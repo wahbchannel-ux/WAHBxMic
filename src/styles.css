@@ -199,3 +199,15 @@ input[type="range"] { width: 100%; accent-color: var(--electric); height: 20px; 
 .settings-actions { display: flex; gap: 10px; margin-top: 14px; }
 ::-webkit-scrollbar { width: 10px; }
 ::-webkit-scrollbar-thumb { background: rgba(139, 92, 246, 0.35); border-radius: 6px; }
+
+/* setup checklist */
+.setup-card { border-color: rgba(168, 85, 247, 0.45); }
+.checklist { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+.check-item { display: flex; align-items: center; gap: 12px; font-size: 14px; color: var(--muted); }
+.check-item.done { color: var(--text); }
+.check-mark {
+  width: 26px; height: 26px; flex: none; border-radius: 50%; display: grid; place-items: center;
+  border: 1px solid var(--border); background: var(--panel-2); font-size: 13px; font-weight: 700; color: var(--lavender);
+}
+.check-item.done .check-mark { background: linear-gradient(135deg, var(--electric), var(--purple)); color: #fff; border: none; }
+.setup-actions { display: flex; gap: 10px; flex-wrap: wrap; margin: 6px 0 10px; }

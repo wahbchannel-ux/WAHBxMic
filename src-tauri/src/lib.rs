@@ -1,4 +1,5 @@
 mod audio;
+mod virtual_mic;
 
 use audio::{DeviceList, Engine, EngineStatus};
 use serde::Serialize;
@@ -24,8 +25,26 @@ fn start_processing(
     engine: State<'_, Engine>,
     input_name: Option<String>,
     output_name: Option<String>,
+    monitor_enabled: Option<bool>,
 ) -> Result<EngineStatus, String> {
-    engine.start(input_name, output_name)
+    // output_name is now the optional monitor (headphones) device;
+    // processed audio itself always routes to the virtual microphone.
+    engine.start(input_name, output_name, monitor_enabled.unwrap_or(false))
+}
+
+#[tauri::command]
+fn open_vb_cable_download() -> Result<virtual_mic::VirtualMicResult, String> {
+    virtual_mic::open_download()
+}
+
+#[tauri::command]
+fn rename_virtual_mic() -> Result<virtual_mic::VirtualMicResult, String> {
+    virtual_mic::rename()
+}
+
+#[tauri::command]
+fn restore_virtual_mic_name() -> Result<virtual_mic::VirtualMicResult, String> {
+    virtual_mic::restore()
 }
 
 #[tauri::command]
@@ -87,7 +106,10 @@ pub fn run() {
             get_levels,
             get_status,
             start_auto_optimize,
-            finish_auto_optimize
+            finish_auto_optimize,
+            open_vb_cable_download,
+            rename_virtual_mic,
+            restore_virtual_mic_name
         ])
         .run(tauri::generate_context!())
         .expect("error while running WAHBxMic");

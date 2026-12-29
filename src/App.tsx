@@ -34,20 +34,25 @@ interface DeviceList {
   inputs: string[]; outputs: string[];
   defaultInput: string | null; defaultOutput: string | null;
   vbCableInput: string | null; vbCableOutput: string | null;
+  virtualMicInstalled: boolean; virtualMicNamed: boolean;
+  discordMicName: string | null;
 }
 interface EngineStatus {
   running: boolean; inputName: string | null; outputName: string | null;
   sampleRate: number; rnnoiseActive: boolean;
   warning: string | null; error: string | null;
+  virtualMicInstalled: boolean; discordMicName: string | null;
+  monitorEnabled: boolean; outputMuted: boolean;
 }
+interface VirtualMicResult { ok: boolean; message: string; }
 
 const DEFAULT_PARAMS: Params = {
-  bypass: false, noiseLevel: 1, noiseEnabled: true,
-  gateEnabled: true, gateThresholdDb: -50,
+  bypass: false, noiseLevel: 2, noiseEnabled: true,
+  gateEnabled: true, gateThresholdDb: -46,
   highpassEnabled: true, highpassHz: 80,
-  eqEnabled: true, eqGainsDb: [0, -1, 0, 2, 2.5],
+  eqEnabled: true, eqGainsDb: [-2, -1, 1, 3, 3],
   compEnabled: true, compThresholdDb: -18, compRatio: 3,
-  compAttackMs: 5, compReleaseMs: 120, compMakeupDb: 3,
+  compAttackMs: 5, compReleaseMs: 120, compMakeupDb: 3.5,
   deesserEnabled: true, deesserAmount: 0.4,
   agcEnabled: true, agcTargetDb: -16, outputGainDb: 0,
 };
@@ -165,7 +170,10 @@ export default function App() {
   const [status, setStatus] = useState<EngineStatus>({
     running: false, inputName: null, outputName: null, sampleRate: 0,
     rnnoiseActive: false, warning: null, error: null,
+    virtualMicInstalled: false, discordMicName: null,
+    monitorEnabled: false, outputMuted: false,
   });
+  const [monitor, setMonitor] = useState<boolean>(() => load("wahbxmic.monitor", false));
   const [levels, setLevels] = useState<Levels>({
     inputRmsDb: -60, inputPeakDb: -60, outputRmsDb: -60, outputPeakDb: -60,
     noiseFloorDb: -60, clipping: false, rnnoiseActive: false, voiceActive: false,
@@ -191,8 +199,13 @@ export default function App() {
     try {
       const list = await invoke<DeviceList>("list_devices");
       setDevices(list);
-      if (!inputName && list.defaultInput) setInputName(list.defaultInput);
-      if (!outputName) setOutputName(list.vbCableInput ?? list.defaultOutput ?? "");
+      const isVirtual = (n: string) =>
+        n === list.vbCableInput || n === list.vbCableOutput ||
+        /cable (input|output)|wahbxmic/i.test(n);
+      if ((!inputName || isVirtual(inputName)) && list.defaultInput && !isVirtual(list.defaultInput))
+        setInputName(list.defaultInput);
+      if (!outputName || isVirtual(outputName))
+        setOutputName(list.defaultOutput && !isVirtual(list.defaultOutput) ? list.defaultOutput : "");
     } catch (e) { setNotice(`Could not list devices: ${e}`); }
   }, [inputName, outputName]);
 
@@ -202,18 +215,54 @@ export default function App() {
       await invoke("set_params", { params });
       const st = await invoke<EngineStatus>("start_processing", {
         inputName: inputName || null, outputName: outputName || null,
+        monitorEnabled: monitor,
       });
       setStatus(st);
       setNotice(st.warning);
     } catch (e) {
       setStatus((s) => ({ ...s, running: false, error: String(e) }));
     } finally { setBusy(""); }
-  }, [params, inputName, outputName]);
+  }, [params, inputName, outputName, monitor]);
 
   const stop = useCallback(async () => {
     const st = await invoke<EngineStatus>("stop_processing").catch(() => null);
     if (st) setStatus(st);
   }, []);
+
+  const createVirtualMic = async () => {
+    if (!devices?.virtualMicInstalled) {
+      try {
+        const res = await invoke<VirtualMicResult>("open_vb_cable_download");
+        setNotice(`${res.message} Steps: 1) Download VB-CABLE (free) 2) Extract, right-click VBCABLE_Setup_x64.exe → Run as administrator → Install 3) Restart Windows 4) Come back and press Recheck.`);
+      } catch (e) { setNotice(String(e)); }
+      return;
+    }
+    setBusy("vmic");
+    setNotice("Windows will ask for administrator permission. Audio will stop for a few seconds while the WAHBxMic microphone is created…");
+    try {
+      const res = await invoke<VirtualMicResult>("rename_virtual_mic");
+      await refreshDevices();
+      setNotice(res.message);
+    } catch (e) { setNotice(String(e)); }
+    finally { setBusy(""); }
+  };
+
+  const restoreVirtualMic = async () => {
+    setBusy("vmic");
+    try {
+      const res = await invoke<VirtualMicResult>("restore_virtual_mic_name");
+      await refreshDevices();
+      setNotice(res.message);
+    } catch (e) { setNotice(String(e)); }
+    finally { setBusy(""); }
+  };
+
+  const toggleMonitor = (v: boolean) => {
+    setMonitor(v);
+    localStorage.setItem("wahbxmic.monitor", JSON.stringify(v));
+    if (v) setNotice("Hear myself is ON at low volume. Use headphones — with speakers your mic will hear itself and make weird sounds.");
+    if (status.running) setNotice("Press Stop, then Start processing again to apply the monitor change.");
+  };
 
   useEffect(() => { refreshDevices(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
@@ -319,6 +368,43 @@ export default function App() {
               </div>
             </header>
 
+            <section className="card setup-card">
+              <h3>🎙 WAHBxMic microphone setup</h3>
+              <div className="checklist">
+                <div className={`check-item ${devices?.virtualMicInstalled ? "done" : ""}`}>
+                  <span className="check-mark">{devices?.virtualMicInstalled ? "✓" : "1"}</span>
+                  <span>{devices?.virtualMicInstalled
+                    ? <>Virtual microphone ready{devices.virtualMicNamed ? <> — named <b>WAHBxMic Virtual Microphone</b></> : ""}</>
+                    : "Create the WAHBxMic microphone (one-time setup)"}</span>
+                </div>
+                <div className={`check-item ${status.running ? "done" : ""}`}>
+                  <span className="check-mark">{status.running ? "✓" : "2"}</span>
+                  <span>{status.running ? "Processing is running" : "Press Start processing"}</span>
+                </div>
+                <div className="check-item">
+                  <span className="check-mark">3</span>
+                  <span>In Discord / OBS choose microphone = <b>{devices?.discordMicName ?? "WAHBxMic Virtual Microphone"}</b></span>
+                </div>
+              </div>
+              <div className="setup-actions">
+                {!devices?.virtualMicNamed && (
+                  <button className="btn primary" onClick={createVirtualMic} disabled={busy === "vmic"}>
+                    {busy === "vmic" ? "Creating…" : devices?.virtualMicInstalled ? "Create WAHBxMic microphone" : "Create WAHBxMic microphone (install VB-CABLE)"}
+                  </button>
+                )}
+                <button className="btn ghost" onClick={refreshDevices}>Recheck</button>
+                {devices?.virtualMicNamed && (
+                  <button className="btn ghost" onClick={restoreVirtualMic} disabled={busy === "vmic"}>Restore original name</button>
+                )}
+              </div>
+              <p className="muted small">Honest note: the device is the free, signed VB-CABLE virtual cable renamed to WAHBxMic —
+                Windows blocks unsigned custom drivers, so this is the safe way to get a real selectable microphone.</p>
+              {status.running && status.outputMuted && (
+                <p className="muted"><b>Output is muted on purpose</b> — no virtual microphone yet, so nothing is sent to your
+                  speakers (that feedback was the weird sound). Finish step 1 and Discord will hear the processed voice.</p>
+              )}
+            </section>
+
             <section className="card hero">
               <div className="mic-orb" style={{ boxShadow: `0 0 ${30 + voiceGlow * 90}px rgba(168,85,247,${0.35 + voiceGlow * 0.5})` }}>
                 <span className="mic-glyph">🎙</span>
@@ -329,7 +415,7 @@ export default function App() {
                 <div className="muted">
                   {status.running
                     ? `${status.inputName} → ${status.outputName} · ${status.sampleRate} Hz`
-                    : "Press Start, then select “CABLE Output” as your mic in Discord / OBS."}
+                    : `Press Start, then select “${devices?.discordMicName ?? "WAHBxMic Virtual Microphone"}” as your mic in Discord / OBS.`}
                 </div>
                 <div className="chips">
                   <span className="chip">Noise: {params.noiseEnabled ? NOISE_LEVELS[params.noiseLevel] : "Off"}</span>
@@ -339,6 +425,8 @@ export default function App() {
                 </div>
                 <Toggle label="Bypass processing (instant raw mic)" value={params.bypass}
                   onChange={(v) => applyParams({ ...params, bypass: v })} />
+                <Toggle label="Hear myself (monitor — headphones only!)" value={monitor}
+                  onChange={toggleMonitor} />
               </div>
             </section>
 
@@ -466,8 +554,10 @@ export default function App() {
             </section>
             <section className="card">
               <h3>Before / after</h3>
-              <p className="muted">Speak, then flip Bypass on the Dashboard to hear the raw mic instantly, and flip it back for the
-                processed voice. In Discord/OBS select <b>CABLE Output</b> and use their mic test to hear exactly what others hear.</p>
+              <p className="muted">Put headphones on, turn on Hear myself, press Start, then flip Bypass to A/B raw vs
+                processed instantly. Or in Discord/OBS select <b>{devices?.discordMicName ?? "WAHBxMic Virtual Microphone"}</b> and
+                use their mic test to hear exactly what others hear.</p>
+              <Toggle label="Hear myself (monitor — headphones only!)" value={monitor} onChange={toggleMonitor} />
               <Toggle label="Bypass (raw microphone)" value={params.bypass}
                 onChange={(v) => applyParams({ ...params, bypass: v })} />
             </section>
@@ -477,7 +567,7 @@ export default function App() {
         {page === "devices" && (
           <>
             <header className="page-head">
-              <div><h1>Devices</h1><p>Processed audio goes to the output; apps listen to CABLE Output.</p></div>
+              <div><h1>Devices</h1><p>Processed audio goes to the WAHBxMic virtual microphone; apps choose it as their mic.</p></div>
               <button className="btn ghost" onClick={refreshDevices}>Refresh</button>
             </header>
             <section className="grid2">
@@ -492,26 +582,39 @@ export default function App() {
                 {devices && devices.inputs.length === 0 && <p className="muted">No microphones found. Check Windows privacy settings → Microphone.</p>}
               </div>
               <div className="card">
-                <h3>Output (send processed voice to)</h3>
+                <h3>Monitor device (Hear myself — headphones)</h3>
                 {(devices?.outputs ?? []).map((name) => (
                   <button key={name} className={`device-row ${outputName === name ? "active" : ""}`}
                     onClick={() => { setOutputName(name); localStorage.setItem("wahbxmic.output", JSON.stringify(name)); }}>
-                    🔊 {name}{name === devices?.vbCableInput ? " · virtual mic ✓" : ""}
+                    🔊 {name}{name === devices?.vbCableInput ? " · virtual mic (automatic)" : ""}
                   </button>
                 ))}
               </div>
             </section>
             <section className="card">
-              <h3>Virtual microphone (VB-CABLE)</h3>
-              {devices?.vbCableInput ? (
-                <p className="muted">✓ VB-CABLE detected. Keep output = <b>{devices.vbCableInput}</b>, press Start,
-                  then in Discord / OBS / Zoom choose microphone = <b>{devices.vbCableOutput ?? "CABLE Output"}</b>.</p>
+              <h3>WAHBxMic virtual microphone</h3>
+              {devices?.virtualMicInstalled ? (
+                <p className="muted">✓ Virtual microphone detected. Press Start, then in Discord / OBS / Zoom choose
+                  microphone = <b>{devices.discordMicName}</b>. Processed audio is routed there automatically —
+                  it is never sent to your speakers unless you enable Hear myself.</p>
               ) : (
-                <p className="muted">VB-CABLE is not installed yet. It is the free, signed virtual audio cable WAHBxMic uses
-                  instead of an unsigned custom driver: download it from <b>vb-audio.com</b>, install, restart Windows,
-                  then press Refresh here. Until then processed audio only plays to the output you select above.</p>
+                <p className="muted">Not installed yet. Click Create below: it opens the official VB-CABLE page
+                  (free, signed). Install as administrator, restart Windows, press Recheck, then click
+                  Create again to name it <b>WAHBxMic Virtual Microphone</b> in Discord.</p>
               )}
-              <p className="muted small">Tip: set your mic format to 48000 Hz in Windows Sound settings so RNNoise AI suppression can run.</p>
+              <div className="setup-actions">
+                {!devices?.virtualMicNamed && (
+                  <button className="btn primary" onClick={createVirtualMic} disabled={busy === "vmic"}>
+                    {busy === "vmic" ? "Creating…" : "Create WAHBxMic microphone"}
+                  </button>
+                )}
+                <button className="btn ghost" onClick={refreshDevices}>Recheck</button>
+                {devices?.virtualMicNamed && (
+                  <button className="btn ghost" onClick={restoreVirtualMic} disabled={busy === "vmic"}>Restore original name</button>
+                )}
+              </div>
+              <p className="muted small">Tip: set your mic format to 48000 Hz in Windows Sound settings so RNNoise AI suppression can run.
+                Renaming asks for administrator permission and briefly restarts Windows audio; original names are saved for undo.</p>
             </section>
           </>
         )}
@@ -525,12 +628,12 @@ export default function App() {
                 onChange={(v) => { setAutoStart(v); localStorage.setItem("wahbxmic.autoStart", JSON.stringify(v)); }} />
               <div className="settings-actions">
                 <button className="btn ghost" onClick={() => { applyParams(DEFAULT_PARAMS); setActivePreset("Custom"); }}>Reset audio settings</button>
-                <button className="btn ghost" onClick={() => setNotice("You are on WAHBxMic v1.0.0. New versions are published on GitHub Releases.")}>Check for updates</button>
+                <button className="btn ghost" onClick={() => setNotice("You are on WAHBxMic v1.1.0. New versions are published on GitHub Releases.")}>Check for updates</button>
               </div>
             </section>
             <section className="card">
               <h3>About WAHBxMic</h3>
-              <p className="muted">Version 1.0.0 · by WAHBx. Rust + Tauri 2, RNNoise AI noise suppression (pure-Rust
+              <p className="muted">Version 1.1.0 · by WAHBx. Rust + Tauri 2, RNNoise AI noise suppression (pure-Rust
                 nnnoiseless), 5-band EQ, compressor, de-esser, AGC and limiter — all processed locally in real time.</p>
             </section>
           </>

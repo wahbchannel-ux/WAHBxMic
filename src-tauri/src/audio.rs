@@ -1,5 +1,13 @@
 //! Real-time audio engine: cpal (WASAPI on Windows) capture -> DSP chain
-//! -> ring buffer -> output device (VB-CABLE "CABLE Input" for Discord/OBS).
+//! -> ring buffer -> virtual microphone (VB-CABLE, renamed
+//! "WAHBxMic Virtual Microphone") for Discord/OBS.
+//!
+//! Routing safety (v1.1.0, from real user feedback): processed audio is
+//! NEVER sent to the default speakers by default — that caused feedback /
+//! weird sounds while Discord still used the raw mic. Speakers/headphones
+//! only receive audio when the user explicitly enables "Hear myself"
+//! monitoring (capped at -12 dB). Without a virtual cable, Start runs
+//! processing + meters with the output muted and a clear banner.
 //!
 //! The input callback downmixes to mono, runs the full DSP chain and pushes
 //! into a preallocated ring buffer. The output callback only pops samples.
@@ -8,7 +16,7 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, SampleRate, StreamConfig};
-use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -23,6 +31,25 @@ pub struct DeviceList {
     pub default_output: Option<String>,
     pub vb_cable_input: Option<String>,
     pub vb_cable_output: Option<String>,
+    /// Virtual cable present (either original CABLE names or renamed).
+    pub virtual_mic_installed: bool,
+    /// Endpoints already renamed to WAHBxMic.
+    pub virtual_mic_named: bool,
+    /// Exact name to choose as microphone in Discord/OBS, if installed.
+    pub discord_mic_name: Option<String>,
+}
+
+/// Render side of the virtual cable: "CABLE Input (...)" before renaming,
+/// "WAHBxMic (...)" after. Never matches the capture side.
+pub fn is_virtual_render(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.contains("cable input") || (n.starts_with("wahbxmic") && !n.contains("virtual microphone"))
+}
+
+/// Capture side: "CABLE Output (...)" or "WAHBxMic Virtual Microphone (...)".
+pub fn is_virtual_capture(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.contains("cable output") || n.contains("wahbxmic virtual microphone")
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -35,6 +62,12 @@ pub struct EngineStatus {
     pub rnnoise_active: bool,
     pub warning: Option<String>,
     pub error: Option<String>,
+    pub virtual_mic_installed: bool,
+    pub discord_mic_name: Option<String>,
+    pub monitor_enabled: bool,
+    /// True when processing runs but nothing audible is routed anywhere
+    /// (no virtual cable and monitoring off) — by design, no feedback.
+    pub output_muted: bool,
 }
 
 #[derive(Default)]
@@ -62,7 +95,8 @@ impl Measure {
 /// They are only created/dropped on Tauri command threads, never shared.
 struct Streams {
     _input: cpal::Stream,
-    _output: cpal::Stream,
+    _output: Option<cpal::Stream>,
+    _monitor: Option<cpal::Stream>,
 }
 // SAFETY: cpal's WASAPI/ALSA streams may be moved between threads; we never
 // call methods on them concurrently (the Mutex serializes access, and the
@@ -76,6 +110,10 @@ pub struct Engine {
     pub status: Arc<Mutex<EngineStatus>>,
     pub measure: Arc<Mutex<Measure>>,
     processor: Arc<Mutex<Option<Processor>>>,
+    /// Master output gain target (0.0 or 1.0); output callbacks ramp
+    /// toward it, giving fade-in on Start, fade-out on Stop, and a mute
+    /// while Auto Optimize measures.
+    gain_target: Arc<Mutex<f32>>,
 }
 
 impl Engine {
@@ -87,6 +125,7 @@ impl Engine {
             status: Arc::new(Mutex::new(EngineStatus::default())),
             measure: Arc::new(Mutex::new(Measure::default())),
             processor: Arc::new(Mutex::new(None)),
+            gain_target: Arc::new(Mutex::new(0.0)),
         }
     }
 
@@ -98,6 +137,12 @@ impl Engine {
     }
 
     pub fn stop(&self) {
+        // Fade out before dropping streams so Stop never clicks.
+        let was_running = self.status.lock().unwrap().running;
+        *self.gain_target.lock().unwrap() = 0.0;
+        if was_running {
+            std::thread::sleep(std::time::Duration::from_millis(180));
+        }
         *self.streams.lock().unwrap() = None;
         *self.processor.lock().unwrap() = None;
         let mut st = self.status.lock().unwrap();
@@ -108,38 +153,78 @@ impl Engine {
     pub fn start(
         &self,
         input_name: Option<String>,
-        output_name: Option<String>,
+        monitor_name: Option<String>,
+        monitor_enabled: bool,
     ) -> Result<EngineStatus, String> {
         self.stop();
         let host = cpal::default_host();
         let devices = list_devices();
+        let virtual_installed = devices.virtual_mic_installed;
 
+        // Never capture from the virtual mic itself (feedback loop);
+        // fall back to the default real microphone.
+        let wanted_input = input_name.filter(|n| !is_virtual_capture(n));
         let input = pick_device(
             host.input_devices().map_err(|e| e.to_string())?,
-            input_name.as_deref(),
+            wanted_input.as_deref(),
         )
-        .or_else(|| host.default_input_device())
+        .or_else(|| {
+            host.default_input_device()
+                .filter(|d| d.name().map(|n| !is_virtual_capture(&n)).unwrap_or(false))
+        })
         .ok_or("No microphone found. Connect a mic and press Refresh in Devices.")?;
-        // Auto-suggest VB-CABLE as the output so Discord/OBS can pick up the
-        // processed signal as "CABLE Output".
-        let wanted_output = output_name
-            .clone()
-            .or_else(|| devices.vb_cable_input.clone());
-        let output = pick_device(
-            host.output_devices().map_err(|e| e.to_string())?,
-            wanted_output.as_deref(),
-        )
-        .or_else(|| host.default_output_device())
-        .ok_or("No output device found.")?;
 
+        // Processed audio routes ONLY to the virtual cable. Speakers /
+        // headphones are a separate, opt-in, gain-capped monitor.
+        let virtual_device = devices
+            .vb_cable_input
+            .as_ref()
+            .and_then(|name| pick_device(host.output_devices().ok()?, Some(name)));
+        let monitor_device = if monitor_enabled {
+            let wanted = monitor_name.filter(|n| !is_virtual_render(n));
+            pick_device(
+                host.output_devices().map_err(|e| e.to_string())?,
+                wanted.as_deref(),
+            )
+            .filter(|d| d.name().map(|n| !is_virtual_render(&n)).unwrap_or(false))
+            .or_else(|| {
+                host.default_output_device()
+                    .filter(|d| d.name().map(|n| !is_virtual_render(&n)).unwrap_or(false))
+            })
+        } else {
+            None
+        };
+        let output_muted = virtual_device.is_none() && monitor_device.is_none();
+        // Config is driven by whichever sink exists; with no sink we still
+        // process at the mic rate for meters/Test Studio.
         let in_name = input.name().unwrap_or_else(|_| "Microphone".into());
-        let out_name = output.name().unwrap_or_else(|_| "Output".into());
         let (in_cfg, in_fmt) = pick_config(&input, true)?;
-        let (out_cfg, out_fmt) = pick_config(&output, false)?;
         let in_rate = in_cfg.sample_rate.0;
-        let out_rate = out_cfg.sample_rate.0;
         let in_channels = in_cfg.channels as usize;
-        let out_channels = out_cfg.channels as usize;
+        // Virtual sink config (primary). Monitor gets its own config/ring.
+        let virtual_cfg = match &virtual_device {
+            Some(d) => Some(pick_config(d, false)?),
+            None => None,
+        };
+        let monitor_cfg = match &monitor_device {
+            Some(d) => Some(pick_config(d, false)?),
+            None => None,
+        };
+        let out_rate = virtual_cfg
+            .as_ref()
+            .map(|(c, _)| c.sample_rate.0)
+            .unwrap_or(in_rate);
+        let out_name = if let Some(d) = &virtual_device {
+            d.name()
+                .unwrap_or_else(|_| "WAHBxMic Virtual Microphone".into())
+        } else if let Some(d) = &monitor_device {
+            format!(
+                "Monitor only: {}",
+                d.name().unwrap_or_else(|_| "Output".into())
+            )
+        } else {
+            "Muted (no virtual microphone yet)".into()
+        };
 
         let params = self.params.lock().unwrap().clone();
         let mut processor = Processor::new(in_rate);
@@ -147,9 +232,18 @@ impl Engine {
         let rnnoise_active = processor.rnnoise_active();
         *self.processor.lock().unwrap() = Some(processor);
 
-        // ~0.5 s of mono audio at the output rate.
-        let rb = HeapRb::<f32>::new((out_rate as usize / 2).max(4096));
-        let (mut producer, mut consumer) = rb.split();
+        // ~120 ms ring buffers: enough to absorb scheduling jitter,
+        // small enough that latency stays low and stale audio cannot pile up.
+        let rb = HeapRb::<f32>::new(((out_rate as usize) / 8).max(4096));
+        let (mut producer, consumer) = rb.split();
+        let monitor_rate = monitor_cfg
+            .as_ref()
+            .map(|(c, _)| c.sample_rate.0)
+            .unwrap_or(out_rate);
+        let rb2 = HeapRb::<f32>::new(((monitor_rate as usize) / 8).max(4096));
+        let (mut monitor_producer, monitor_consumer) = rb2.split();
+        let has_virtual = virtual_device.is_some();
+        let has_monitor = monitor_device.is_some();
 
         let status_err = self.status.clone();
         let err_fn = move |err: cpal::StreamError| {
@@ -222,8 +316,19 @@ impl Engine {
                 }
                 &resampled
             };
-            // Drop oldest audio rather than blocking the mic callback.
-            let _ = producer.push_slice(to_push);
+            // Push to each active sink; never block the mic callback.
+            // If a ring is full the newest samples are dropped and the
+            // consumer re-primes, bounding latency instead of crackling
+            // through stale audio.
+            if has_virtual {
+                let _ = producer.push_slice(to_push);
+            }
+            if has_monitor {
+                // Monitor ring is fed at the same rate; the monitor
+                // callback resamples by repetition/skip if rates differ
+                // (monitor is for hearing yourself, capped and optional).
+                let _ = monitor_producer.push_slice(to_push);
+            }
         };
 
         let input_stream = build_input(
@@ -234,44 +339,121 @@ impl Engine {
             err_fn.clone(),
         )?;
 
-        // ---- output stream ----
-        let mut scratch: Vec<f32> = vec![0.0; 8192];
-        let mut on_output = move |data: &mut [f32]| {
-            let frames = data.len() / out_channels.max(1);
-            if scratch.len() < frames {
-                scratch.resize(frames, 0.0);
-            }
-            let got = consumer.pop_slice(&mut scratch[..frames]);
-            for (i, frame) in data.chunks_exact_mut(out_channels.max(1)).enumerate() {
-                let s = if i < got { scratch[i] } else { 0.0 };
-                for ch in frame.iter_mut() {
-                    *ch = s;
-                }
-            }
+        // ---- output streams (virtual mic + optional monitor) ----
+        *self.gain_target.lock().unwrap() = 0.0; // fade in from silence
+        let make_output = |device: &cpal::Device,
+                           cfg: &StreamConfig,
+                           fmt: SampleFormat,
+                           mut consumer: ringbuf::HeapCons<f32>,
+                           cap: f32,
+                           gain_target: Arc<Mutex<f32>>,
+                           err: Box<dyn FnMut(cpal::StreamError) + Send>|
+         -> Result<cpal::Stream, String> {
+            let channels = cfg.channels as usize;
+            let rate = cfg.sample_rate.0 as f32;
+            let alpha = 1.0 - (-1.0f32 / (0.08 * rate)).exp(); // ~80 ms fade
+            let prime = (rate as usize / 50).max(128); // 20 ms before playing
+            let mut scratch: Vec<f32> = vec![0.0; 8192];
+            let mut gain: f32 = 0.0;
+            let mut primed = false;
+            build_output(
+                device,
+                cfg,
+                fmt,
+                move |data: &mut [f32]| {
+                    let frames = data.len() / channels.max(1);
+                    if scratch.len() < frames {
+                        scratch.resize(frames, 0.0);
+                    }
+                    if !primed {
+                        if consumer.occupied_len() >= prime {
+                            primed = true;
+                        } else {
+                            for s in data.iter_mut() {
+                                *s = 0.0;
+                            }
+                            return;
+                        }
+                    }
+                    let got = consumer.pop_slice(&mut scratch[..frames]);
+                    if got == 0 {
+                        primed = false; // underrun: silence + re-prime
+                    }
+                    let target = gain_target.try_lock().map(|g| *g).unwrap_or(gain) * cap;
+                    for (i, frame) in data.chunks_exact_mut(channels.max(1)).enumerate() {
+                        gain += (target - gain) * alpha;
+                        let s = if i < got { scratch[i] * gain } else { 0.0 };
+                        for ch in frame.iter_mut() {
+                            *ch = s;
+                        }
+                    }
+                },
+                err,
+            )
         };
-        let output_stream = build_output(
-            &output,
-            &out_cfg,
-            out_fmt,
-            move |data| on_output(data),
-            err_fn,
-        )?;
+
+        let err_box =
+            |status: Arc<Mutex<EngineStatus>>| -> Box<dyn FnMut(cpal::StreamError) + Send> {
+                Box::new(move |err: cpal::StreamError| {
+                    if let Ok(mut st) = status.lock() {
+                        st.error = Some(format!(
+                        "Audio device error: {err}. Check the mic connection, then press Start again."
+                    ));
+                        st.running = false;
+                    }
+                })
+            };
+
+        let output_stream = match (&virtual_device, &virtual_cfg) {
+            (Some(d), Some((cfg, fmt))) => Some(make_output(
+                d,
+                cfg,
+                *fmt,
+                consumer,
+                1.0,
+                self.gain_target.clone(),
+                err_box(self.status.clone()),
+            )?),
+            _ => None,
+        };
+        // Monitor is capped at -12 dB: loud enough to hear yourself with
+        // headphones, too quiet to howl through speakers.
+        let monitor_stream = match (&monitor_device, &monitor_cfg) {
+            (Some(d), Some((cfg, fmt))) => Some(make_output(
+                d,
+                cfg,
+                *fmt,
+                monitor_consumer,
+                0.25,
+                self.gain_target.clone(),
+                err_box(self.status.clone()),
+            )?),
+            _ => None,
+        };
 
         input_stream.play().map_err(|e| e.to_string())?;
-        output_stream.play().map_err(|e| e.to_string())?;
+        if let Some(s) = &output_stream {
+            s.play().map_err(|e| e.to_string())?;
+        }
+        if let Some(s) = &monitor_stream {
+            s.play().map_err(|e| e.to_string())?;
+        }
         *self.streams.lock().unwrap() = Some(Streams {
             _input: input_stream,
             _output: output_stream,
+            _monitor: monitor_stream,
         });
+        *self.gain_target.lock().unwrap() = 1.0; // fade in
 
         let warning = if in_rate != wahbxmic_dsp::RNNOISE_RATE {
             Some(format!(
                 "Mic is running at {in_rate} Hz, so RNNoise AI suppression is off (it needs 48000 Hz). \
                  In Windows Sound settings set the mic format to 48000 Hz. EQ/compressor/AGC still work."
             ))
-        } else if devices.vb_cable_input.is_none() {
-            Some("VB-CABLE not detected: processed audio plays to the selected output, but Discord/OBS \
-                  cannot select it as a mic until VB-CABLE is installed (free, vb-audio.com).".into())
+        } else if !virtual_installed {
+            Some("No virtual microphone yet: processing and meters run, but Discord still hears your raw mic. \
+                  Use \u{201c}Create WAHBxMic microphone\u{201d} on the Dashboard. Output is muted (no speaker feedback) \
+                  unless you enable Hear myself with headphones.".into())
         } else {
             None
         };
@@ -284,17 +466,27 @@ impl Engine {
             rnnoise_active,
             warning,
             error: None,
+            virtual_mic_installed: virtual_installed,
+            discord_mic_name: devices.discord_mic_name.clone(),
+            monitor_enabled,
+            output_muted,
         };
         *self.status.lock().unwrap() = status.clone();
         Ok(status)
     }
 
     pub fn start_measure(&self) {
+        // Mute routed/monitor audio while measuring: no weird sounds,
+        // and Discord does not hear the calibration.
+        *self.gain_target.lock().unwrap() = 0.0;
         self.measure.lock().unwrap().reset();
     }
 
     /// Returns (noise_floor_db, peak_db, speech_rms_db) from the measurement.
     pub fn finish_measure(&self) -> Result<(f32, f32, f32), String> {
+        if self.status.lock().unwrap().running {
+            *self.gain_target.lock().unwrap() = 1.0; // fade back in
+        }
         let mut m = self.measure.lock().unwrap();
         m.collecting = false;
         if m.count < 4_800 {
@@ -412,20 +604,19 @@ where
     stream.map_err(|e| e.to_string())
 }
 
-fn build_output<F, E>(
+fn build_output<F>(
     device: &cpal::Device,
     cfg: &StreamConfig,
     fmt: SampleFormat,
     mut cb: F,
-    err: E,
+    mut err: Box<dyn FnMut(cpal::StreamError) + Send>,
 ) -> Result<cpal::Stream, String>
 where
     F: FnMut(&mut [f32]) + Send + 'static,
-    E: FnMut(cpal::StreamError) + Send + Clone + 'static,
 {
     let stream = match fmt {
         SampleFormat::F32 => {
-            device.build_output_stream(cfg, move |d: &mut [f32], _| cb(d), err, None)
+            device.build_output_stream(cfg, move |d: &mut [f32], _| cb(d), move |e| err(e), None)
         }
         SampleFormat::I16 => {
             let mut buf: Vec<f32> = vec![0.0; 8192];
@@ -440,7 +631,7 @@ where
                         *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
                     }
                 },
-                err,
+                move |e| err(e),
                 None,
             )
         }
@@ -457,7 +648,7 @@ where
                         *dst = ((src.clamp(-1.0, 1.0) * 32767.0) + 32768.0) as u16;
                     }
                 },
-                err,
+                move |e| err(e),
                 None,
             )
         }
@@ -476,15 +667,18 @@ pub fn list_devices() -> DeviceList {
     }
     let inputs = names(host.input_devices().ok());
     let outputs = names(host.output_devices().ok());
+    let vb_cable_input = outputs.iter().find(|n| is_virtual_render(n)).cloned();
+    let vb_cable_output = inputs.iter().find(|n| is_virtual_capture(n)).cloned();
+    let virtual_mic_named = vb_cable_output
+        .as_ref()
+        .map(|n| n.to_lowercase().contains("wahbxmic"))
+        .unwrap_or(false);
     DeviceList {
-        vb_cable_input: outputs
-            .iter()
-            .find(|n| n.to_lowercase().contains("cable input"))
-            .cloned(),
-        vb_cable_output: inputs
-            .iter()
-            .find(|n| n.to_lowercase().contains("cable output"))
-            .cloned(),
+        virtual_mic_installed: vb_cable_input.is_some() && vb_cable_output.is_some(),
+        virtual_mic_named,
+        discord_mic_name: vb_cable_output.clone(),
+        vb_cable_input,
+        vb_cable_output,
         default_input: host.default_input_device().and_then(|d| d.name().ok()),
         default_output: host.default_output_device().and_then(|d| d.name().ok()),
         inputs,

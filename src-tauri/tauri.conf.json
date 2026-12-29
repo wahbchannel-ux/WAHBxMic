@@ -1,1 +1,52 @@
-{"$schema":"https://schema.tauri.app/config/2","app":{"security":{"csp":null},"windows":[{"backgroundColor":"#08080D","height":720,"minHeight":600,"minWidth":900,"resizable":true,"theme":"Dark","title":"WAHBxMic","width":1100}]},"build":{"beforeBuildCommand":"npm run build","beforeDevCommand":"npm run dev","devUrl":"http://localhost:1420","frontendDist":"../dist"},"bundle":{"active":true,"icon":["icons/32x32.png","icons/128x128.png","icons/128x128@2x.png","icons/icon.icns","icons/icon.ico"],"longDescription":"WAHBxMic cleans up cheap laptop microphones in real time with RNNoise AI noise suppression, EQ, compression, de-essing and AGC, and routes the result to Discord/OBS through VB-CABLE.","shortDescription":"AI-powered microphone enhancement","targets":["nsis"],"windows":{"nsis":{"headerImage":"icons/header.bmp","installMode":"currentUser","installerIcon":"icons/icon.ico","sidebarImage":"icons/sidebar.bmp"}}},"identifier":"com.wahbx.wahbxmic","productName":"WAHBxMic","version":"1.0.0"}
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "security": {
+      "csp": null
+    },
+    "windows": [
+      {
+        "backgroundColor": "#08080D",
+        "height": 720,
+        "minHeight": 600,
+        "minWidth": 900,
+        "resizable": true,
+        "theme": "Dark",
+        "title": "WAHBxMic",
+        "width": 1100
+      }
+    ]
+  },
+  "build": {
+    "beforeBuildCommand": "npm run build",
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../dist"
+  },
+  "bundle": {
+    "active": true,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "longDescription": "WAHBxMic cleans up cheap laptop microphones in real time with RNNoise AI noise suppression, EQ, compression, de-essing and AGC, and routes the result to Discord/OBS through VB-CABLE.",
+    "shortDescription": "AI-powered microphone enhancement",
+    "targets": [
+      "nsis"
+    ],
+    "windows": {
+      "nsis": {
+        "headerImage": "icons/header.bmp",
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "sidebarImage": "icons/sidebar.bmp"
+      }
+    }
+  },
+  "identifier": "com.wahbx.wahbxmic",
+  "productName": "WAHBxMic",
+  "version": "1.1.0"
+}

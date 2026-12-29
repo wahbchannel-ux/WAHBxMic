@@ -17,22 +17,37 @@ Grab **WAHBxMic-Setup.exe** from the [Releases](../../releases) page and run it.
 Windows SmartScreen may warn because the installer is not code-signed yet:
 click **More info → Run anyway**.
 
-## Setup for Discord / OBS (virtual microphone)
+## Setup for Discord / OBS (WAHBxMic virtual microphone)
 
-WAHBxMic routes processed audio through **VB-CABLE**, a free signed virtual audio
-cable (instead of an unsigned custom driver that Windows would block):
+WAHBxMic gives you a real selectable microphone named
+**"WAHBxMic Virtual Microphone"**. Under the hood it is **VB-CABLE**, a free
+signed virtual audio cable, renamed for WAHBxMic — Windows blocks unsigned
+custom drivers, so this is the safe, legitimate route. The app walks you
+through it with a live 3-step checklist on the Dashboard:
 
-1. Install VB-CABLE from [vb-audio.com](https://vb-audio.com/Cable/) and restart Windows.
-2. In Windows Sound settings, set your microphone format to **48000 Hz**
-   (required for RNNoise AI suppression).
-3. Open WAHBxMic → **Devices**: microphone = your real mic, output = **CABLE Input**.
-4. Press **Start processing** on the Dashboard.
-5. In Discord / OBS / Zoom, select microphone = **CABLE Output**.
-6. Hit **Auto Optimize**, stay silent 1 second, then speak — WAHBxMic measures
-   your room and mic and configures itself.
+1. Click **Create WAHBxMic microphone**. If VB-CABLE is not installed yet,
+   the official vb-audio.com page opens: download it, run
+   `VBCABLE_Setup_x64.exe` as administrator, install, restart Windows,
+   then press **Recheck** in WAHBxMic.
+2. Click **Create WAHBxMic microphone** again and accept the Windows
+   administrator prompt. WAHBxMic renames the cable endpoints (original
+   names are backed up; **Restore original name** undoes it) and briefly
+   restarts Windows audio.
+3. In Windows Sound settings, set your real microphone format to
+   **48000 Hz** (required for RNNoise AI suppression).
+4. Press **Start processing**, then in Discord / OBS / Zoom select
+   microphone = **WAHBxMic Virtual Microphone** (restart Discord if it was
+   already open).
+5. Hit **Auto Optimize**, stay silent 1 second, then speak — WAHBxMic
+   measures your room and mic and configures itself. Output is muted while
+   it measures, so no weird sounds.
 
-Without VB-CABLE, processed audio still plays to any output you select
-(useful for monitoring), but other apps cannot pick it up as a microphone.
+**No feedback by design:** processed audio goes only to the virtual
+microphone, never to your speakers. "Hear myself" monitoring is off by
+default, capped at low volume, and meant for headphones. Without the
+virtual cable installed, Start still runs processing and meters, but the
+output stays muted and the app tells you Discord still hears your raw mic
+until setup is finished.
 
 ## Features
 
@@ -52,7 +67,7 @@ Without VB-CABLE, processed audio still plays to any output you select
 
 - RNNoise needs a **48 kHz** microphone; at other rates the app tells you and
   the rest of the chain (EQ/comp/AGC) still runs.
-- The virtual microphone is VB-CABLE, not a custom signed driver (see RESEARCH.md).
+- The virtual microphone is VB-CABLE renamed to WAHBxMic, not a custom signed driver (see RESEARCH.md). Renaming needs one administrator prompt and briefly restarts Windows audio; it is fully reversible from inside the app.
 - The installer is unsigned, so SmartScreen shows a warning on first run.
 - A cheap mic has physical limits — WAHBxMic cleans the signal, it cannot
   invent detail the hardware never captured.

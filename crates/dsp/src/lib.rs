@@ -47,20 +47,20 @@ impl Default for Params {
     fn default() -> Self {
         Self {
             bypass: false,
-            noise_level: 1,
+            noise_level: 2,
             noise_enabled: true,
             gate_enabled: true,
-            gate_threshold_db: -50.0,
+            gate_threshold_db: -46.0,
             highpass_enabled: true,
             highpass_hz: 80.0,
             eq_enabled: true,
-            eq_gains_db: [0.0, -1.0, 0.0, 2.0, 2.5],
+            eq_gains_db: [-2.0, -1.0, 1.0, 3.0, 3.0],
             comp_enabled: true,
             comp_threshold_db: -18.0,
             comp_ratio: 3.0,
             comp_attack_ms: 5.0,
             comp_release_ms: 120.0,
-            comp_makeup_db: 3.0,
+            comp_makeup_db: 3.5,
             deesser_enabled: true,
             deesser_amount: 0.4,
             agc_enabled: true,
@@ -189,6 +189,10 @@ pub struct Processor {
     deess_gain: f32,
     agc_gain: f32,
     agc_env: f32,
+    comp_gain: f32,
+    gain_smooth: f32,
+    bypass_mix: f32,
+    started: bool,
     // Levels
     in_rms: f32,
     out_rms: f32,
@@ -222,6 +226,10 @@ impl Processor {
             deess_gain: 1.0,
             agc_gain: 1.0,
             agc_env: 0.0,
+            comp_gain: 1.0,
+            gain_smooth: 1.0,
+            bypass_mix: 0.0,
+            started: false,
             in_rms: 0.0,
             out_rms: 0.0,
             in_peak: 0.0,
@@ -235,6 +243,13 @@ impl Processor {
     }
 
     pub fn set_params(&mut self, params: Params) {
+        // Before the first sample, snap smoothing state so there is no
+        // ramp from an arbitrary initial value; afterwards every change
+        // (preset, Auto Optimize, bypass) crossfades instead of clicking.
+        if !self.started {
+            self.gain_smooth = db_to_lin(params.output_gain_db);
+            self.bypass_mix = if params.bypass { 1.0 } else { 0.0 };
+        }
         self.params = params;
     }
     pub fn params(&self) -> &Params {
@@ -296,6 +311,7 @@ impl Processor {
     }
 
     pub fn process_sample(&mut self, input: f32) -> f32 {
+        self.started = true;
         let p = self.params.clone();
         // Level tracking (input, pre-processing)
         self.in_rms = self.in_rms * 0.999 + input * input * 0.001;
@@ -313,10 +329,11 @@ impl Processor {
             self.noise_floor = self.noise_floor * 0.99995 + rms * 0.00005;
         }
 
-        if p.bypass {
-            self.track_output(input);
-            return input;
-        }
+        // Bypass crossfade target; the actual mix happens at the end so
+        // toggling bypass (A/B test) never clicks or jumps in level.
+        let bypass_target = if p.bypass { 1.0 } else { 0.0 };
+        let bc = self.coeff(25.0);
+        self.bypass_mix = bc * self.bypass_mix + (1.0 - bc) * bypass_target;
 
         // DC removal
         let mut x = input - self.dc_x1 + 0.995 * self.dc_y1;
@@ -394,31 +411,43 @@ impl Processor {
             } else {
                 p.comp_makeup_db * 0.5
             };
-            x *= db_to_lin(gain_db);
+            // Smooth compressor gain so preset/Auto-Optimize changes and
+            // makeup jumps ramp over ~30 ms instead of stepping.
+            let gc = self.coeff(30.0);
+            self.comp_gain = gc * self.comp_gain + (1.0 - gc) * db_to_lin(gain_db);
+            x *= self.comp_gain;
         }
 
-        // AGC: slow gain toward target RMS, clamped to +/-18 dB.
+        // AGC: deliberately slow (anti-pumping). Long envelope, ~1 s gain
+        // ramp, +/-12 dB clamp, 1.5 dB deadband, and it only adapts while
+        // speech is present so room noise is never pumped up in pauses.
         if p.agc_enabled {
-            let c = self.coeff(250.0);
+            let c = self.coeff(500.0);
             self.agc_env = c * self.agc_env + (1.0 - c) * x * x;
             let rms_db = lin_to_db(self.agc_env.sqrt());
-            if rms_db > -60.0 {
-                let want_db = (p.agc_target_db - rms_db).clamp(-18.0, 18.0);
-                let want = db_to_lin(want_db);
-                let g = self.coeff(400.0);
-                self.agc_gain = g * self.agc_gain + (1.0 - g) * want;
+            if rms_db > -50.0 {
+                let want_db = (p.agc_target_db - rms_db).clamp(-12.0, 12.0);
+                if (want_db - lin_to_db(self.agc_gain)).abs() > 1.5 {
+                    let want = db_to_lin(want_db);
+                    let g = self.coeff(1000.0);
+                    self.agc_gain = g * self.agc_gain + (1.0 - g) * want;
+                }
             }
             x *= self.agc_gain;
         }
 
-        x *= db_to_lin(p.output_gain_db);
+        // Smoothed output gain: slider/preset/Auto-Optimize changes ramp.
+        let oc = self.coeff(40.0);
+        self.gain_smooth = oc * self.gain_smooth + (1.0 - oc) * db_to_lin(p.output_gain_db);
+        x *= self.gain_smooth;
 
         // Limiter: soft knee into a hard ceiling at -0.3 dBFS.
         let ceiling = 0.966;
         if x.abs() > ceiling {
             x = ceiling * (x / ceiling).tanh();
         }
-        let out = x.clamp(-0.99, 0.99);
+        let processed = x.clamp(-0.99, 0.99);
+        let out = processed * (1.0 - self.bypass_mix) + input.clamp(-0.99, 0.99) * self.bypass_mix;
         self.track_output(out);
         out
     }
@@ -611,6 +640,69 @@ mod tests {
         assert!(quiet.comp_makeup_db >= 6.0);
         let hot = recommend(-55.0, -1.0, -12.0);
         assert_eq!(hot.comp_makeup_db, 0.0);
+    }
+
+    #[test]
+    fn output_gain_change_ramps_not_steps() {
+        let mut proc = Processor::new(48_000);
+        proc.set_params(quiet_params());
+        let mut buf = sine(440.0, 48_000, 1.0, 0.2);
+        proc.process_block(&mut buf[..24_000]);
+        // Jump output gain by +12 dB mid-stream: the next samples must
+        // ramp up gradually, not step instantly to 4x.
+        let mut p = quiet_params();
+        p.output_gain_db = 12.0;
+        proc.set_params(p);
+        let mut tail = sine(440.0, 48_000, 0.5, 0.2);
+        proc.process_block(&mut tail);
+        assert!(
+            rms(&tail[..480]) < 0.25,
+            "stepped too fast: {}",
+            rms(&tail[..480])
+        );
+        assert!(
+            rms(&tail[19_200..]) > 0.45,
+            "never reached target: {}",
+            rms(&tail[19_200..])
+        );
+    }
+
+    #[test]
+    fn bypass_toggle_crossfades() {
+        let mut proc = Processor::new(48_000);
+        let mut p = quiet_params();
+        p.output_gain_db = -20.0; // processed is much quieter than raw
+        proc.set_params(p.clone());
+        let mut buf = sine(440.0, 48_000, 1.0, 0.5);
+        proc.process_block(&mut buf[..24_000]);
+        p.bypass = true;
+        proc.set_params(p);
+        let mut tail = sine(440.0, 48_000, 0.5, 0.5);
+        proc.process_block(&mut tail);
+        // Immediately after toggling it is still near processed level,
+        // and only later reaches the raw level: a crossfade, no click.
+        assert!(
+            rms(&tail[..480]) < 0.18,
+            "jumped instantly: {}",
+            rms(&tail[..480])
+        );
+        assert!((rms(&tail[19_200..]) - 0.354).abs() < 0.03);
+    }
+
+    #[test]
+    fn agc_does_not_pump_silence() {
+        let mut proc = Processor::new(48_000);
+        let mut p = quiet_params();
+        p.agc_enabled = true;
+        proc.set_params(p);
+        // Near-silence room noise for 2 s must stay near-silence.
+        let mut buf = sine(300.0, 48_000, 2.0, 0.0005);
+        proc.process_block(&mut buf);
+        assert!(
+            rms(&buf[72_000..]) < 0.002,
+            "pumped: {}",
+            rms(&buf[72_000..])
+        );
     }
 
     #[test]
