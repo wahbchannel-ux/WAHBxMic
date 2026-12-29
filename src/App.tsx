@@ -46,15 +46,18 @@ interface EngineStatus {
 }
 interface VirtualMicResult { ok: boolean; message: string; }
 
+/* Default = "Clean Laptop Mic": transparent config for a mic that is
+   already clean. Stacking full suppression + gate + AGC + EQ cuts on a
+   good laptop mic is what made v1.1.0 sound muffled/robotic. */
 const DEFAULT_PARAMS: Params = {
-  bypass: false, noiseLevel: 2, noiseEnabled: true,
-  gateEnabled: true, gateThresholdDb: -46,
-  highpassEnabled: true, highpassHz: 80,
-  eqEnabled: true, eqGainsDb: [-2, -1, 1, 3, 3],
-  compEnabled: true, compThresholdDb: -18, compRatio: 3,
-  compAttackMs: 5, compReleaseMs: 120, compMakeupDb: 3.5,
-  deesserEnabled: true, deesserAmount: 0.4,
-  agcEnabled: true, agcTargetDb: -16, outputGainDb: 0,
+  bypass: false, noiseLevel: 0, noiseEnabled: true,
+  gateEnabled: false, gateThresholdDb: -55,
+  highpassEnabled: true, highpassHz: 60,
+  eqEnabled: true, eqGainsDb: [0, 0, 0, 1, 1],
+  compEnabled: true, compThresholdDb: -14, compRatio: 2,
+  compAttackMs: 10, compReleaseMs: 180, compMakeupDb: 0.5,
+  deesserEnabled: true, deesserAmount: 0.2,
+  agcEnabled: false, agcTargetDb: -16, outputGainDb: 0,
 };
 
 const NOISE_LEVELS = ["Natural", "Balanced", "Strong", "Maximum"];
@@ -65,16 +68,17 @@ function preset(patch: Partial<Params>): Params {
   return { ...DEFAULT_PARAMS, ...patch, eqGainsDb: patch.eqGainsDb ?? [...DEFAULT_PARAMS.eqGainsDb] };
 }
 const PRESETS: Record<string, Params> = {
-  "Professional Studio": preset({ noiseLevel: 1, eqGainsDb: [-1, -2, 0, 2.5, 3], compThresholdDb: -16, compRatio: 2.5, compMakeupDb: 2, deesserAmount: 0.5, highpassHz: 70 }),
-  "Podcast Voice": preset({ noiseLevel: 2, eqGainsDb: [2, 0, 0, 2, 2], compThresholdDb: -20, compRatio: 4, compMakeupDb: 5, agcTargetDb: -14, highpassHz: 75 }),
-  "Streaming Voice": preset({ noiseLevel: 2, eqGainsDb: [1, -1, 1, 3, 3.5], compThresholdDb: -18, compRatio: 3.5, compMakeupDb: 4, gateThresholdDb: -48 }),
-  "Gaming Voice": preset({ noiseLevel: 3, eqGainsDb: [-3, -2, 1.5, 4, 4], compThresholdDb: -16, compRatio: 4, compMakeupDb: 4, gateThresholdDb: -44, highpassHz: 100 }),
-  "Discord Voice": preset({ noiseLevel: 2, eqGainsDb: [-2, -1, 1, 3, 3], compThresholdDb: -18, compRatio: 3, compMakeupDb: 3.5, gateThresholdDb: -46 }),
-  "Meeting Voice": preset({ noiseLevel: 1, eqGainsDb: [-2, 0, 1.5, 2.5, 2], compThresholdDb: -20, compRatio: 2.5, compMakeupDb: 4, deesserAmount: 0.3 }),
-  "Natural Voice": preset({ noiseLevel: 0, eqGainsDb: [0, 0, 0, 0.5, 1], compThresholdDb: -14, compRatio: 2, compMakeupDb: 1, agcEnabled: false, deesserAmount: 0.25 }),
-  "Deep Voice": preset({ noiseLevel: 1, eqGainsDb: [5, 3, 0, 1, 1.5], compThresholdDb: -18, compRatio: 3, compMakeupDb: 3, highpassHz: 60 }),
-  "Clear Voice": preset({ noiseLevel: 2, eqGainsDb: [-3, -2, 1, 4, 5], compThresholdDb: -18, compRatio: 3, compMakeupDb: 3, deesserAmount: 0.6, highpassHz: 90 }),
-  "Laptop Mic Boost": preset({ noiseLevel: 3, eqGainsDb: [-4, -3, 2, 4.5, 5], compThresholdDb: -24, compRatio: 4, compMakeupDb: 7, gateThresholdDb: -45, highpassHz: 110, agcTargetDb: -13 }),
+  "Clean Laptop Mic": preset({}),
+  "Professional Studio": preset({ noiseLevel: 1, eqGainsDb: [0, -1, 0, 1.5, 2], compThresholdDb: -16, compRatio: 2.5, compMakeupDb: 1.5, deesserAmount: 0.3, highpassHz: 70 }),
+  "Podcast Voice": preset({ noiseLevel: 1, eqGainsDb: [1.5, -0.5, 0, 1.5, 1.5], compThresholdDb: -20, compRatio: 3, compMakeupDb: 3, agcEnabled: true, agcTargetDb: -15, deesserAmount: 0.3, highpassHz: 70 }),
+  "Streaming Voice": preset({ noiseLevel: 2, eqGainsDb: [0.5, -0.5, 0.5, 2, 2.5], compThresholdDb: -18, compRatio: 3, compMakeupDb: 2.5, agcEnabled: true, deesserAmount: 0.3 }),
+  "Discord Voice": preset({ noiseLevel: 1, eqGainsDb: [-0.5, -0.5, 0.5, 2, 2], compThresholdDb: -18, compRatio: 2.5, compMakeupDb: 2, agcEnabled: true, deesserAmount: 0.25 }),
+  "Gaming Voice": preset({ noiseLevel: 2, gateEnabled: true, gateThresholdDb: -50, eqGainsDb: [-1, -1, 1, 2.5, 3], compThresholdDb: -16, compRatio: 3, compMakeupDb: 2.5, agcEnabled: true, highpassHz: 90 }),
+  "Meeting Voice": preset({ noiseLevel: 1, eqGainsDb: [0, 0, 0.5, 1.5, 1.5], compThresholdDb: -20, compRatio: 2.5, compMakeupDb: 2.5, agcEnabled: true, deesserAmount: 0.25 }),
+  "Natural Voice": preset({ eqGainsDb: [0, 0, 0, 0.5, 0.5], deesserAmount: 0.15 }),
+  "Deep Voice": preset({ noiseLevel: 1, eqGainsDb: [3.5, 1.5, 0, 0.5, 1], compThresholdDb: -18, compRatio: 2.5, compMakeupDb: 2, highpassHz: 55 }),
+  "Clear Voice": preset({ noiseLevel: 1, eqGainsDb: [-1, -1, 0.5, 2.5, 3], compThresholdDb: -18, compRatio: 2.5, compMakeupDb: 2, deesserAmount: 0.35, highpassHz: 80 }),
+  "Laptop Mic Boost": preset({ noiseLevel: 2, gateEnabled: true, gateThresholdDb: -52, eqGainsDb: [-1.5, -1, 1, 3, 3.5], compThresholdDb: -22, compRatio: 3.5, compMakeupDb: 5, agcEnabled: true, agcTargetDb: -14, highpassHz: 90 }),
 };
 
 type Page = "dashboard" | "enhance" | "presets" | "test" | "devices" | "settings";
@@ -161,8 +165,17 @@ function Slider({ label, value, min, max, step, unit, onChange }: {
 /* ---------- app ---------- */
 export default function App() {
   const [page, setPage] = useState<Page>("dashboard");
-  const [params, setParamsState] = useState<Params>(() => load("wahbxmic.params", DEFAULT_PARAMS));
-  const [activePreset, setActivePreset] = useState<string>(() => load("wahbxmic.preset", "Discord Voice"));
+  const [params, setParamsState] = useState<Params>(() => {
+    // v1.2 migration: settings saved by v1.1 are the heavy stack that
+    // sounded muffled on clean mics — reset once to Clean Laptop Mic.
+    if (localStorage.getItem("wahbxmic.paramsVersion") !== "2") {
+      localStorage.setItem("wahbxmic.paramsVersion", "2");
+      localStorage.setItem("wahbxmic.preset", JSON.stringify("Clean Laptop Mic"));
+      return { ...DEFAULT_PARAMS };
+    }
+    return load("wahbxmic.params", DEFAULT_PARAMS);
+  });
+  const [activePreset, setActivePreset] = useState<string>(() => load("wahbxmic.preset", "Clean Laptop Mic"));
   const [customPresets, setCustomPresets] = useState<Record<string, Params>>(() => load("wahbxmic.customPresets", {}));
   const [devices, setDevices] = useState<DeviceList | null>(null);
   const [inputName, setInputName] = useState<string>(() => load("wahbxmic.input", ""));
@@ -397,6 +410,9 @@ export default function App() {
                   <button className="btn ghost" onClick={restoreVirtualMic} disabled={busy === "vmic"}>Restore original name</button>
                 )}
               </div>
+              <p className="muted small">💡 Sounds muffled? Your laptop may already remove noise by itself — stacking two noise
+                removers dulls the voice. Use the <b>Clean Laptop Mic</b> preset (now the default) and let Auto Optimize
+                measure: on a clean mic it stays transparent instead of forcing Strong.</p>
               <p className="muted small">Honest note: the device is the free, signed VB-CABLE virtual cable renamed to WAHBxMic —
                 Windows blocks unsigned custom drivers, so this is the safe way to get a real selectable microphone.</p>
               {status.running && status.outputMuted && (
@@ -628,12 +644,12 @@ export default function App() {
                 onChange={(v) => { setAutoStart(v); localStorage.setItem("wahbxmic.autoStart", JSON.stringify(v)); }} />
               <div className="settings-actions">
                 <button className="btn ghost" onClick={() => { applyParams(DEFAULT_PARAMS); setActivePreset("Custom"); }}>Reset audio settings</button>
-                <button className="btn ghost" onClick={() => setNotice("You are on WAHBxMic v1.1.0. New versions are published on GitHub Releases.")}>Check for updates</button>
+                <button className="btn ghost" onClick={() => setNotice("You are on WAHBxMic v1.2.0. New versions are published on GitHub Releases.")}>Check for updates</button>
               </div>
             </section>
             <section className="card">
               <h3>About WAHBxMic</h3>
-              <p className="muted">Version 1.1.0 · by WAHBx. Rust + Tauri 2, RNNoise AI noise suppression (pure-Rust
+              <p className="muted">Version 1.2.0 · by WAHBx. Rust + Tauri 2, RNNoise AI noise suppression (pure-Rust
                 nnnoiseless), 5-band EQ, compressor, de-esser, AGC and limiter — all processed locally in real time.</p>
             </section>
           </>

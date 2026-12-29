@@ -3705,7 +3705,7 @@ dependencies = [
 
 [[package]]
 name = "wahbxmic"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "cpal",
  "ringbuf",
@@ -3718,7 +3718,7 @@ dependencies = [
 
 [[package]]
 name = "wahbxmic-dsp"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "nnnoiseless",
  "serde",

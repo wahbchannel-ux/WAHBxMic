@@ -44,42 +44,74 @@ pub struct Params {
 }
 
 impl Default for Params {
+    /// First-run default = the transparent "Clean Laptop Mic" config.
+    /// A laptop mic that already has good built-in noise reduction must
+    /// not be buried under a second full processing chain: that stacking
+    /// is what made v1.1.0 sound muffled/robotic on clean microphones.
     fn default() -> Self {
-        Self {
-            bypass: false,
-            noise_level: 2,
-            noise_enabled: true,
-            gate_enabled: true,
-            gate_threshold_db: -46.0,
-            highpass_enabled: true,
-            highpass_hz: 80.0,
-            eq_enabled: true,
-            eq_gains_db: [-2.0, -1.0, 1.0, 3.0, 3.0],
-            comp_enabled: true,
-            comp_threshold_db: -18.0,
-            comp_ratio: 3.0,
-            comp_attack_ms: 5.0,
-            comp_release_ms: 120.0,
-            comp_makeup_db: 3.5,
-            deesser_enabled: true,
-            deesser_amount: 0.4,
-            agc_enabled: true,
-            agc_target_db: -16.0,
-            output_gain_db: 0.0,
-        }
+        Self::clean_laptop()
     }
 }
 
 impl Params {
-    /// Dry/wet mix for RNNoise per level. Maximum also lowers the gate.
+    /// Transparent preset for an already-clean laptop microphone:
+    /// gentle adaptive suppression, near-flat EQ, no gate, no AGC,
+    /// feather-light compression and de-essing, 60 Hz high-pass only.
+    pub fn clean_laptop() -> Self {
+        Self {
+            bypass: false,
+            noise_level: 0,
+            noise_enabled: true,
+            gate_enabled: false,
+            gate_threshold_db: -55.0,
+            highpass_enabled: true,
+            highpass_hz: 60.0,
+            eq_enabled: true,
+            eq_gains_db: [0.0, 0.0, 0.0, 1.0, 1.0],
+            comp_enabled: true,
+            comp_threshold_db: -14.0,
+            comp_ratio: 2.0,
+            comp_attack_ms: 10.0,
+            comp_release_ms: 180.0,
+            comp_makeup_db: 0.5,
+            deesser_enabled: true,
+            deesser_amount: 0.2,
+            agc_enabled: false,
+            agc_target_db: -16.0,
+            output_gain_db: 0.0,
+        }
+    }
+
+    /// Base dry/wet mix for RNNoise per level (before speech adaptation).
+    /// v1.1.0 used 0.85/1.0/1.0 for Balanced/Strong/Maximum, so most
+    /// presets replaced the voice with the denoiser output entirely.
     pub fn noise_wet(&self) -> f32 {
         match self.noise_level {
-            0 => 0.55,
-            1 => 0.85,
-            2 => 1.0,
+            0 => 0.40,
+            1 => 0.65,
+            2 => 0.85,
             _ => 1.0,
         }
     }
+
+    /// Speech-adaptive wet mix: when RNNoise is confident this frame is
+    /// speech, back the denoiser off so the natural voice (already clean
+    /// on a good laptop mic) passes through; between words, apply the
+    /// full base mix so room noise is still killed. Maximum stays
+    /// aggressive on purpose.
+    pub fn adaptive_wet(&self, speech_probability: f32) -> f32 {
+        let depth = match self.noise_level {
+            0 => 0.65,
+            1 => 0.55,
+            2 => 0.40,
+            _ => 0.15,
+        };
+        let prob = speech_probability.clamp(0.0, 1.0);
+        // Smoothstep so mid probabilities do not cause wet pumping.
+        let shaped = prob * prob * (3.0 - 2.0 * prob);
+        self.noise_wet() * (1.0 - depth * shaped)
+    }
+
     pub fn effective_gate_db(&self) -> f32 {
         if self.noise_level >= 3 {
             self.gate_threshold_db + 6.0
@@ -180,6 +212,7 @@ pub struct Processor {
     frame_in: [f32; RNNOISE_FRAME],
     frame_fill: usize,
     denoised_queue: VecDeque<f32>,
+    wet_smooth: f32,
     // Gate / compressor / de-esser / AGC envelopes
     gate_env: f32,
     gate_gain: f32,
@@ -206,6 +239,7 @@ pub struct Processor {
 impl Processor {
     pub fn new(sample_rate: u32) -> Self {
         let params = Params::default();
+        let initial_wet = params.noise_wet();
         let mut p = Self {
             sample_rate,
             cached: params.clone(),
@@ -218,6 +252,7 @@ impl Processor {
             frame_in: [0.0; RNNOISE_FRAME],
             frame_fill: 0,
             denoised_queue: VecDeque::with_capacity(RNNOISE_FRAME * 2),
+            wet_smooth: initial_wet,
             gate_env: 0.0,
             gate_gain: 1.0,
             comp_env: 0.0,
@@ -287,8 +322,22 @@ impl Processor {
             }
             let mut out = [0.0f32; RNNOISE_FRAME];
             self.speech_probability = self.denoise.process_frame(&mut out, &scaled);
-            let wet = self.params.noise_wet();
+            // Adapt wet to speech confidence, smoothed across frames:
+            // release fast when speech starts (protect the voice),
+            // re-engage slowly in pauses (no noise pumping), and ramp
+            // per-sample inside the frame so there is no zipper noise.
+            let target_wet = self.params.adaptive_wet(self.speech_probability);
+            let alpha = if target_wet < self.wet_smooth {
+                0.55
+            } else {
+                0.18
+            };
+            let wet_from = self.wet_smooth;
+            self.wet_smooth += alpha * (target_wet - self.wet_smooth);
+            let wet_to = self.wet_smooth;
             for i in 0..RNNOISE_FRAME {
+                let t = (i + 1) as f32 / RNNOISE_FRAME as f32;
+                let wet = wet_from + (wet_to - wet_from) * t;
                 let denoised = out[i] / 32767.0;
                 let mixed = self.frame_in[i] * (1.0 - wet) + denoised * wet;
                 if self.denoised_queue.len() < RNNOISE_FRAME * 4 {
@@ -361,7 +410,7 @@ impl Processor {
             let target = if lin_to_db(self.gate_env) > p.effective_gate_db() {
                 1.0
             } else {
-                0.08 // gentle floor instead of digital silence
+                0.15 // gentle floor instead of digital silence
             };
             let g = self.coeff(if target > self.gate_gain { 3.0 } else { 60.0 });
             self.gate_gain = g * self.gate_gain + (1.0 - g) * target;
@@ -386,8 +435,8 @@ impl Processor {
             } else {
                 r * self.deess_env + (1.0 - r) * hf
             };
-            let excess_db = (lin_to_db(self.deess_env) + 28.0).max(0.0);
-            let reduction_db = (excess_db * p.deesser_amount).min(9.0);
+            let excess_db = (lin_to_db(self.deess_env) + 24.0).max(0.0);
+            let reduction_db = (excess_db * p.deesser_amount).min(6.0);
             let target = db_to_lin(-reduction_db);
             let g = self.coeff(if target < self.deess_gain { 1.5 } else { 50.0 });
             self.deess_gain = g * self.deess_gain + (1.0 - g) * target;
@@ -409,7 +458,7 @@ impl Processor {
             let gain_db = if over > 0.0 {
                 -over * (1.0 - 1.0 / p.comp_ratio.max(1.0)) + p.comp_makeup_db
             } else {
-                p.comp_makeup_db * 0.5
+                p.comp_makeup_db * 0.35
             };
             // Smooth compressor gain so preset/Auto-Optimize changes and
             // makeup jumps ramp over ~30 ms instead of stepping.
@@ -474,27 +523,47 @@ impl Processor {
 /// Auto Optimize recommendation from measured room/mic statistics.
 /// Pure function so it is unit-testable and honest about its inputs.
 pub fn recommend(noise_floor_db: f32, peak_db: f32, speech_rms_db: f32) -> Params {
-    let mut p = Params::default();
-    p.noise_level = if noise_floor_db > -38.0 {
+    // Already-clean mic (low measured noise floor, e.g. a laptop with
+    // good built-in noise reduction): recommend the transparent config
+    // instead of stacking Strong suppression on a clean signal.
+    if noise_floor_db <= -50.0 {
+        let mut p = Params::clean_laptop();
+        if peak_db > -3.0 {
+            p.comp_makeup_db = 0.0;
+            p.comp_threshold_db = -12.0;
+            p.comp_ratio = 3.0;
+        } else if speech_rms_db < -34.0 {
+            // Very quiet clean mic: a little more gentle lift, still no AGC.
+            p.comp_threshold_db = -20.0;
+            p.comp_makeup_db = 2.0;
+        }
+        return p;
+    }
+    let mut p = Params::clean_laptop();
+    p.noise_level = if noise_floor_db > -35.0 {
         3
-    } else if noise_floor_db > -48.0 {
+    } else if noise_floor_db > -42.0 {
         2
-    } else if noise_floor_db > -58.0 {
-        1
     } else {
-        0
+        1
     };
-    p.gate_threshold_db = (noise_floor_db + 7.0).clamp(-65.0, -30.0);
-    p.highpass_hz = if noise_floor_db > -45.0 { 100.0 } else { 75.0 };
-    // Quiet mic -> more makeup + AGC headroom; hot mic -> tame it.
+    p.gate_enabled = noise_floor_db > -42.0;
+    p.gate_threshold_db = (noise_floor_db + 7.0).clamp(-60.0, -32.0);
+    p.highpass_hz = if noise_floor_db > -40.0 { 90.0 } else { 70.0 };
+    p.eq_gains_db = [0.0, -0.5, 0.5, 2.0, 2.0];
+    p.deesser_amount = 0.3;
+    p.comp_enabled = true;
+    p.comp_threshold_db = -18.0;
+    p.comp_ratio = 2.5;
+    p.comp_makeup_db = 2.0;
+    p.agc_enabled = speech_rms_db < -28.0;
     if speech_rms_db < -30.0 {
-        p.comp_makeup_db = 6.0;
-        p.comp_threshold_db = -24.0;
-        p.eq_gains_db = [-2.0, -1.0, 1.0, 3.0, 3.5];
+        p.comp_makeup_db = 4.0;
+        p.comp_threshold_db = -22.0;
     } else if peak_db > -3.0 {
         p.comp_makeup_db = 0.0;
         p.comp_threshold_db = -14.0;
-        p.comp_ratio = 4.0;
+        p.comp_ratio = 3.5;
     }
     p
 }
@@ -636,10 +705,153 @@ mod tests {
     fn recommend_scales_with_noise() {
         assert_eq!(recommend(-70.0, -10.0, -20.0).noise_level, 0);
         assert_eq!(recommend(-30.0, -10.0, -20.0).noise_level, 3);
-        let quiet = recommend(-55.0, -20.0, -38.0);
-        assert!(quiet.comp_makeup_db >= 6.0);
+        assert_eq!(recommend(-46.0, -10.0, -20.0).noise_level, 1);
+        assert_eq!(recommend(-38.0, -10.0, -20.0).noise_level, 2);
+        // Clean mic: transparent config, no gate/AGC stacking.
+        let clean = recommend(-58.0, -10.0, -20.0);
+        assert!(!clean.gate_enabled && !clean.agc_enabled);
+        assert!(clean.eq_gains_db.iter().all(|g| g.abs() <= 1.0));
+        assert_eq!(clean.highpass_hz, 60.0);
         let hot = recommend(-55.0, -1.0, -12.0);
         assert_eq!(hot.comp_makeup_db, 0.0);
+    }
+
+    #[test]
+    fn adaptive_wet_protects_speech() {
+        for (level, max_speech_wet) in [(0u8, 0.18f32), (1, 0.35), (2, 0.55), (3, 0.90)] {
+            let p = Params {
+                noise_level: level,
+                ..Params::default()
+            };
+            let silence = p.adaptive_wet(0.0);
+            let speech = p.adaptive_wet(1.0);
+            println!("level {level}: wet silence={silence:.3} speech={speech:.3}");
+            assert_eq!(silence, p.noise_wet());
+            assert!(speech < silence, "level {level}");
+            assert!(
+                speech <= max_speech_wet,
+                "level {level} speech wet {speech}"
+            );
+        }
+        // Base mixes are no longer full-wet below Maximum.
+        assert!(
+            Params {
+                noise_level: 0,
+                ..Params::default()
+            }
+            .noise_wet()
+                <= 0.45
+        );
+        assert!(
+            Params {
+                noise_level: 1,
+                ..Params::default()
+            }
+            .noise_wet()
+                <= 0.70
+        );
+        assert!(
+            Params {
+                noise_level: 2,
+                ..Params::default()
+            }
+            .noise_wet()
+                <= 0.90
+        );
+    }
+
+    fn harmonic_voice(sr: u32, secs: f32) -> Vec<f32> {
+        // Speech-like: 120 Hz fundamental + decaying harmonics with a
+        // slow amplitude envelope, peak ~0.35.
+        (0..(sr as f32 * secs) as usize)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let env = 0.75 + 0.25 * (std::f32::consts::TAU * 3.0 * t).sin();
+                let mut v = 0.0;
+                for (h, amp) in [
+                    (1.0, 1.0),
+                    (2.0, 0.55),
+                    (3.0, 0.35),
+                    (4.0, 0.22),
+                    (6.0, 0.14),
+                    (8.0, 0.09),
+                    (12.0, 0.05),
+                    (20.0, 0.03),
+                ] {
+                    v += amp * (std::f32::consts::TAU * 120.0 * h * t).sin();
+                }
+                v * 0.16 * env
+            })
+            .collect()
+    }
+
+    #[test]
+    fn clean_preset_preserves_clean_voice() {
+        let input = harmonic_voice(48_000, 2.0);
+        let mut proc = Processor::new(48_000);
+        proc.set_params(Params::clean_laptop());
+        let mut buf = input.clone();
+        proc.process_block(&mut buf);
+        // Compare steady-state second half. RNNoise adds ~10 ms latency
+        // and the filters shift phase, so search the best alignment lag
+        // and also compare harmonic amplitudes directly (spectrum is
+        // what "muffled" destroys: lost highs / boosted lows).
+        let a = &input[48_000..72_000];
+        let ratio = rms(&buf[48_000..72_000]) / rms(a);
+        let mut corr = 0.0f32;
+        for lag in 380..=580usize {
+            let b = &buf[48_000 + lag..72_000 + lag];
+            let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+            let c = dot
+                / (a.iter().map(|x| x * x).sum::<f32>().sqrt()
+                    * b.iter().map(|y| y * y).sum::<f32>().sqrt());
+            corr = corr.max(c);
+        }
+        let goertzel = |v: &[f32], freq: f32| {
+            let w = std::f32::consts::TAU * freq / 48_000.0;
+            let (mut re, mut im) = (0.0f32, 0.0f32);
+            for (i, x) in v.iter().enumerate() {
+                re += x * (w * i as f32).cos();
+                im -= x * (w * i as f32).sin();
+            }
+            (re * re + im * im).sqrt() / v.len() as f32
+        };
+        let seg_in = &input[48_000..72_000];
+        let seg_out = &buf[48_000..72_000];
+        let mut harm = String::new();
+        for f in [120.0, 360.0, 960.0, 2_400.0] {
+            let r = goertzel(seg_out, f) / goertzel(seg_in, f).max(1e-9);
+            harm.push_str(&format!(" {f:.0}Hz={r:.2}"));
+            assert!((0.55..=1.45).contains(&r), "harmonic {f}Hz ratio {r}");
+        }
+        println!("clean preset: rms ratio={ratio:.3} best-lag correlation={corr:.3} speech_prob={:.3} harmonics:{harm}",
+                 proc.speech_probability);
+        assert!((0.75..=1.30).contains(&ratio), "rms ratio {ratio}");
+        assert!(corr > 0.80, "correlation {corr} (voice mangled)");
+    }
+
+    #[test]
+    fn strong_still_kills_noise_only() {
+        let mut proc = Processor::new(48_000);
+        let mut p = quiet_params();
+        p.noise_enabled = true;
+        p.noise_level = 2; // Strong
+        proc.set_params(p);
+        let mut seed: u32 = 0x8765_4321;
+        let mut buf: Vec<f32> = (0..96_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((seed >> 9) as f32 / (1 << 23) as f32 - 1.0) * 0.25
+            })
+            .collect();
+        let before = rms(&buf[48_000..]);
+        proc.process_block(&mut buf);
+        let after = rms(&buf[48_000..]);
+        println!(
+            "strong noise-only: before={before:.4} after={after:.4} ({:.1} dB)",
+            lin_to_db(after / before)
+        );
+        assert!(after < before * 0.5, "before={before} after={after}");
     }
 
     #[test]

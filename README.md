@@ -11,6 +11,16 @@ No accounts, no telemetry, your audio never leaves your PC.
 
 ![WAHBxMic icon](src-tauri/icons/128x128.png)
 
+
+> **Sounds muffled or robotic?** Your laptop probably already removes
+> noise by itself (Windows audio enhancements / Realtek / Intel). Stacking
+> a second full noise remover on top dulls the voice. Use the
+> **Clean Laptop Mic** preset (the default since v1.2.0): suppression
+> backs off automatically while you speak and only works hard between
+> words, with no gate or AGC. Auto Optimize also stays transparent when
+> it measures an already-clean mic. Save Strong/Maximum for genuinely
+> noisy rooms.
+
 ## Download
 
 Grab **WAHBxMic-Setup.exe** from the [Releases](../../releases) page and run it.
